@@ -7,7 +7,7 @@ import sys
 from dataclasses import dataclass, field
 
 from ..commands import Command
-from .keys import KEY_CODES, MODIFIERS, flags_for
+from .keys import KEY_CODES, MODIFIERS, flags_for, normalize_key
 from .mapping import Mapping
 
 
@@ -183,6 +183,25 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         return [OSEvent("sleep", ms=a["ms"])]
 
     return []  # say, done, note, task, inspect: no OS input
+
+
+def seed_held(held: HeldState, reported: list[str]) -> None:
+    """Take the keys a client reports as down (client.state `held`). A mouse
+    button comes as "mouse_left" (or "mouse"): it is the held button, never a
+    key, since a key needs a key code to let go of it. A button the client
+    does not report stays as the executor knows it."""
+    keys: list[str] = []
+    for name in reported:
+        k = name.strip().lower()
+        if k.startswith("mouse"):
+            held.button = k.removeprefix("mouse").lstrip("_") or "left"
+            continue
+        # Clients name keys their own way (ctrl, rightalt): only a key this
+        # executor can let go of is kept, under its own name.
+        key = normalize_key(k) or k
+        if key in KEY_CODES and key not in keys:
+            keys.append(key)
+    held.keys = keys
 
 
 def release_all(held: HeldState) -> list[OSEvent]:
