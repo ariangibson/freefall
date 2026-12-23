@@ -18,16 +18,12 @@ OLLAMA_PORT = 11434
 # reads `think`. Ollama ignores fields it does not know, so both are sent and
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
-# Most servers count thinking against max_tokens. A thinking model can spend
-# the planner's whole budget thinking and write no command, so an effort that
-# asks for thinking ("low", "medium", ...) gets this much more room. "none"
-# gets none: with the template switches below, models stop thinking. Only a
-# ceiling: a model that thinks less answers just as fast.
-THINKING_ROOM = 2048
 # Thinking off for chat templates: "thinking" (DeepSeek V3.1+, Kimi) and
 # "enable_thinking" (Qwen3, GLM). Many servers (synthetic.new among them)
 # ignore reasoning_effort "none" but honor these; llama.cpp and vLLM pass
 # them to the template, where a name the template does not use is ignored.
+# Sent with every thinking-off request, Ollama's default included: a
+# llama.cpp server behind an `ollama:` spec ignores the other two fields.
 TEMPLATE_THINK_OFF = {"thinking": False, "enable_thinking": False}
 # Where servers stream a thinking model's reasoning (never shown or run).
 REASONING_FIELDS = ("reasoning_content", "reasoning")
@@ -84,6 +80,9 @@ class OpenAICompatibleProvider:
         # Why the last reply had no text, in plain words ("" when it had text
         # or there is nothing to say); the brain adds it to its error.
         self.empty_reply_note = ""
+        # The server did not honor Thinking Off (it refused the switch, or the
+        # model thought anyway); the brain reports it and clears it.
+        self.thinking_note = ""
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -93,15 +92,20 @@ class OpenAICompatibleProvider:
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = build_payload(self.model, messages, images, max_tokens)
+        # max_tokens stays the configured budget: thinking that does not fit
+        # ends in an empty reply that says so (empty_reply_note).
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
+            p["chat_template_kwargs"] = dict(TEMPLATE_THINK_OFF)
         elif self.reasoning_effort:
             p["reasoning_effort"] = self.reasoning_effort
-            if self.reasoning_effort.lower() == "none":
+            if self.asks_think_off:
                 p["chat_template_kwargs"] = dict(TEMPLATE_THINK_OFF)
-            else:
-                p["max_tokens"] = max_tokens + THINKING_ROOM
         return p
+
+    @property
+    def asks_think_off(self) -> bool:
+        return self.think_off or self.reasoning_effort.lower() == "none"
 
     async def stream(
         self,
@@ -136,6 +140,8 @@ class OpenAICompatibleProvider:
         body = str(exc).partition(": ")[2].lower()
         if not any(word in body for word in ("reasoning", "chat_template", "thinking")):
             return False
+        if self.asks_think_off:
+            self.thinking_note = "the server refused Thinking Off, so the model may think"
         self.reasoning_effort = ""
         return True
 
@@ -176,16 +182,24 @@ class OpenAICompatibleProvider:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
         self.timing.mark_done()
+        ignored = bool(thought) and self.asks_think_off
+        if ignored:
+            self.thinking_note = "the server ignored Thinking Off: the model still thinks, which slows every step"
         if not wrote:
-            self.empty_reply_note = empty_reply_note(finish, thought)
+            self.empty_reply_note = empty_reply_note(finish, thought, think_off_ignored=ignored)
 
 
-def empty_reply_note(finish: str | None, thought: int) -> str:
+def empty_reply_note(finish: str | None, thought: int, *, think_off_ignored: bool = False) -> str:
     """Why a reply had no text, for the brain's error; "" when unknown."""
     if thought and finish == "length":
+        if think_off_ignored:
+            return (
+                f"the server ignored Thinking Off: the model spent its whole reply thinking ({thought} characters) "
+                "and hit its token limit. Pick a model or server that can turn thinking off"
+            )
         return (
             f"the model spent its whole reply thinking ({thought} characters) and hit its token limit. "
-            "Set Thinking to Off, or pick a model that can turn thinking off"
+            "Set Thinking to Off, pick a model that can turn thinking off, or raise max_tokens"
         )
     if thought:
         return f"the model only thought ({thought} characters) and wrote no answer"

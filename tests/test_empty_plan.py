@@ -18,9 +18,20 @@ THINKING = 'data: {"choices":[{"delta":{"reasoning_content":"Let me look at the 
 END = "data: [DONE]\n\n"
 
 
-def plan(monkeypatch, body, *, stop=False):
+# The plain compatible provider, and Ollama's default (thinking off).
+PROVIDERS = {
+    "openai-compatible": lambda: OpenAICompatibleProvider("test", None, "https://example.invalid"),
+    "ollama": lambda: OpenAICompatibleProvider(
+        "test", None, "https://example.invalid", vendor="ollama", think_off=True
+    ),
+}
+
+
+def plan(monkeypatch, body, *, stop=False, provider="openai-compatible", printed=None):
     brain, _, backend, _ = make("", verify_done=False)
-    brain.provider = OpenAICompatibleProvider("test", None, "https://example.invalid")
+    brain.provider = PROVIDERS[provider]()
+    if printed is not None:
+        brain.print = printed.append
     requests = []
 
     def reply(request):
@@ -40,11 +51,13 @@ def plan(monkeypatch, body, *, stop=False):
     return result
 
 
-@pytest.mark.parametrize("body", [END, USAGE, ROLE + END, BLANK + BLANK + END])
-def test_empty_plan_stops_without_sending_the_screen_again(monkeypatch, body):
-    result = plan(monkeypatch, body)
-    assert result.status == "error" and result.failed_model == "openai-compatible:test"
-    assert result.error == "the planner returned no text"
+@pytest.mark.parametrize("provider", PROVIDERS)
+@pytest.mark.parametrize("body", [END, USAGE, ROLE + END, BLANK + BLANK + END, EMPTY_AT_LIMIT])
+def test_empty_plan_stops_without_sending_the_screen_again(monkeypatch, body, provider):
+    result = plan(monkeypatch, body, provider=provider)
+    assert result.status == "error" and result.failed_model == f"{provider}:test"
+    # A reply cut at the token limit also says so.
+    assert result.error.startswith("the planner returned no text")
     assert result.commands == 0
 
 
@@ -57,27 +70,65 @@ def test_empty_plan_stops_without_sending_the_screen_again(monkeypatch, body):
     ],
 )
 def test_an_empty_plan_says_why(monkeypatch, body, says):
-    result = plan(monkeypatch, body)
+    result = plan(monkeypatch, body)  # no effort set: Thinking Off was not asked for
     assert result.status == "error" and result.commands == 0
     assert result.error.startswith("the planner returned no text: ") and says in result.error
 
 
 def test_thinking_off_also_sends_the_chat_template_switches():
     # synthetic.new ignores reasoning_effort "none"; these turn thinking off there.
+    off = {"thinking": False, "enable_thinking": False}
     p = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort="none")
-    assert p.payload([], [], 600)["chat_template_kwargs"] == {"thinking": False, "enable_thinking": False}
+    assert p.payload([], [], 600)["chat_template_kwargs"] == off
     for effort in ("low", ""):
         p = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort=effort)
         assert "chat_template_kwargs" not in p.payload([], [], 600)
 
 
-def test_thinking_on_gets_room_to_answer():
-    from freefall.providers.openai_compatible import THINKING_ROOM
+def test_the_default_ollama_payload_turns_thinking_off_for_llama_cpp_too():
+    # llama.cpp behind `ollama:` (base_urls.ollama = ".../8080/v1") ignores
+    # reasoning_effort and think; only the template switches stop thinking.
+    from freefall.config import Config
+    from freefall.providers.openai_compatible import create
 
-    # "none" turns thinking off with the template switches: no extra room.
-    for effort, room in (("low", THINKING_ROOM), ("high", THINKING_ROOM), ("none", 0), ("", 0)):
-        p = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort=effort)
-        assert p.payload([], [], 600)["max_tokens"] == 600 + room
+    cfg = Config()
+    cfg.base_urls = {"ollama": "http://127.0.0.1:8080/v1"}
+    p = create("qwen3:8b", cfg, vendor="ollama")
+    body = p.payload([], [], 600)
+    assert body["chat_template_kwargs"] == {"thinking": False, "enable_thinking": False}
+    assert body["reasoning_effort"] == "none" and body["think"] is False
+
+
+@pytest.mark.parametrize("effort", ["low", "high", "none", ""])
+def test_the_reply_budget_stays_the_configured_max_tokens(effort):
+    p = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort=effort)
+    assert p.payload([], [], 600)["max_tokens"] == 600
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_a_server_that_ignores_thinking_off_is_named(monkeypatch, provider):
+    printed = []
+    if provider == "openai-compatible":
+        monkeypatch.setitem(
+            PROVIDERS,
+            provider,
+            lambda: OpenAICompatibleProvider("test", None, "https://example.invalid", reasoning_effort="none"),
+        )
+    result = plan(monkeypatch, THINKING + EMPTY_AT_LIMIT, provider=provider, printed=printed)
+    assert result.error.startswith("the planner returned no text: the server ignored Thinking Off")
+    assert any("the server ignored Thinking Off" in line for line in printed)
+
+
+def test_a_server_that_thinks_with_thinking_off_is_named_even_when_it_answers(monkeypatch):
+    printed = []
+    monkeypatch.setitem(
+        PROVIDERS,
+        "openai-compatible",
+        lambda: OpenAICompatibleProvider("test", None, "https://example.invalid", reasoning_effort="none"),
+    )
+    result = plan(monkeypatch, THINKING + COMMAND + END, printed=printed)
+    assert result.status == "done"
+    assert sum("ignored Thinking Off" in line for line in printed) == 1
 
 
 def test_text_can_follow_a_role_and_whitespace_and_end_with_usage(monkeypatch):
@@ -99,6 +150,9 @@ def test_only_a_refusal_of_the_effort_drops_it():
         return p._drop_rejected_effort(ProviderError(text, status=status)), p.reasoning_effort
 
     assert drops("HTTP 422 from box.lan: chat_template_kwargs is not allowed", 422) == (True, "")
+    p = OpenAICompatibleProvider("m", None, "https://example.invalid", reasoning_effort="none")
+    p._drop_rejected_effort(ProviderError("HTTP 400 from box.lan: unknown field reasoning_effort", status=400))
+    assert p.thinking_note == "the server refused Thinking Off, so the model may think"
     assert drops("HTTP 400 from box.lan: reasoning_effort must be low, medium or high", 400) == (True, "")
     # The host is not the reason: only the body counts.
     assert drops("HTTP 400 from thinking.example.com: image too large", 400) == (False, "none")
