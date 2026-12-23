@@ -242,17 +242,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// runs (the popover's spot, the user's drag, or the default). Only a
     /// drag moves it.
     private var panelAnchor: CGPoint?
+    /// The box's size when last placed: a move that changes it is a resize.
+    private var panelSize: CGSize = .zero
+    /// Freefall is moving the box itself (its moves are never a drag).
+    private var placingPanel = false
 
     /// The box at its anchor, kept inside the visible frame.
     func placePanel(_ p: NSWindow, in visible: CGRect) {
-        guard let tl = panelAnchor else {
-            let inside = CommandBox.clamped(p.frame, to: visible)
-            if inside != p.frame { p.setFrame(inside, display: true) }
-            return
+        let inside = panelAnchor.map { CommandBox.panelFrame(topLeft: $0, size: p.frame.size, visibleFrame: visible) }
+            ?? CommandBox.clamped(p.frame, to: visible)
+        if inside != p.frame {
+            placingPanel = true
+            p.setFrame(inside, display: true)
+            placingPanel = false
         }
-        let want = CGRect(x: tl.x, y: tl.y - p.frame.height, width: p.frame.width, height: p.frame.height)
-        let inside = CommandBox.clamped(want, to: visible)
-        if inside != p.frame { p.setFrame(inside, display: true) }
+        panelSize = p.frame.size
     }
 
     /// The floating command box, on `screen` or else the screen the pointer
@@ -270,7 +274,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         commandPanel?.close()
         let screens = NSScreen.screens
         let pointer = CommandBox.visibleFrame(at: NSEvent.mouseLocation, screens: screens.map { ($0.frame, $0.visibleFrame) })
-        guard let screen = screen ?? screens.first(where: { $0.visibleFrame == pointer }) ?? NSScreen.main else { return }
+        guard let pointerScreen = screen ?? screens.first(where: { $0.visibleFrame == pointer }) ?? NSScreen.main else { return }
+        // The display first: the box is sized for it (a saved spot on a
+        // shorter display than the pointer's gets a box that fits there).
+        let home = CommandBox.panelHome(popoverTopLeft: popoverSpot, dragged: draggedPanelSpot,
+                                        pointer: screens.firstIndex(of: pointerScreen) ?? -1,
+                                        visibleFrames: screens.map(\.visibleFrame))
+        let screen = screens.indices.contains(home.screen) ? screens[home.screen] : pointerScreen
         let host = NSHostingController(rootView: commandView(on: screen).background(P.surface))
         host.sizingOptions = [.preferredContentSize]
         host.view.setFrameSize(host.preferredContentSize)  // placed from its real size, as the popover
@@ -284,16 +294,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         p.isReleasedWhenClosed = false
         p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         p.setAccessibilityLabel("Freefall command box")
-        if let tl = popoverSpot {
-            p.setFrameOrigin(CommandBox.clamped(CGRect(x: tl.x, y: tl.y - p.frame.height, width: p.frame.width,
-                                                       height: p.frame.height), to: screen.visibleFrame).origin)
-        } else if let tl = draggedPanelSpot, let saved = NSScreen.screens.first(where: { $0.visibleFrame.contains(tl) }) {
-            p.setFrameOrigin(CommandBox.clamped(CGRect(x: tl.x, y: tl.y - p.frame.height, width: p.frame.width,
-                                                       height: p.frame.height), to: saved.visibleFrame).origin)
+        if let tl = home.topLeft {
+            p.setFrame(CommandBox.panelFrame(topLeft: tl, size: p.frame.size, visibleFrame: screen.visibleFrame),
+                       display: false)
         } else {
             p.setFrameOrigin(CommandBox.floatingOrigin(size: p.frame.size, visibleFrame: screen.visibleFrame))
         }
         panelAnchor = CGPoint(x: p.frame.minX, y: p.frame.maxY)
+        panelSize = p.frame.size
         stopPanelWatch()
         let center = NotificationCenter.default
         panelWatch = [
@@ -303,13 +311,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     self.placePanel(p, in: (p.screen ?? screen).visibleFrame)
                 }
             },
-            // A drag (the mouse is down, and not by Drive mode) is the user's:
-            // remember it. Any other move (AppKit re-placing the box as a task
-            // runs) goes back to the anchor.
+            // A drag by the user (see CommandBox.isUserDrag) is remembered.
+            // Any other move (AppKit re-placing or growing the box as a task
+            // runs, a Drive stroke) goes back to the anchor.
             center.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { [weak self, weak p] _ in
                 MainActor.assumeIsolated {
                     guard let self, let p else { return }
-                    if NSEvent.pressedMouseButtons & 1 != 0, !InjectedInput.shared.posting {
+                    if self.placingPanel { return }
+                    if CommandBox.isUserDrag(buttonDown: NSEvent.pressedMouseButtons & 1 != 0,
+                                             injecting: InjectedInput.shared.posting, placing: self.placingPanel,
+                                             size: p.frame.size, lastSize: self.panelSize) {
                         let spot = CGPoint(x: p.frame.minX, y: p.frame.maxY)
                         self.panelAnchor = spot
                         self.draggedPanelSpot = spot
